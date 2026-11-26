@@ -246,16 +246,16 @@ written and translated where the rest of the copy lives:
 | `below-minimum` | smaller than the field's `min`, reported on blur |
 
 **Submit the minor units, not a decimal.** `JSON.stringify` throws on a `bigint`,
-which is a useful nudge: send the count as a string and the exponent beside it,
+which is a useful nudge: send the count as digits with the exponent beside it,
 and the other end needs no opinion about how many decimals the currency has.
+`toWire` writes exactly that shape.
 
 ```ts
+import { toWire } from "amountfield";
+
 const submit = ({ price }: { price: Money }) =>
-  post("/orders", {
-    amount: String(price.minor), // "123450"
-    currency: price.currency,
-    exponent: price.exponent,
-  });
+  post("/orders", { price: toWire(price) });
+  // { amount: "123450", currency: "EUR", exponent: 2 }
 ```
 
 ## Four behaviours worth knowing
@@ -375,6 +375,30 @@ It goes one way only. The value stays in minor units, nothing here is ever read
 back, and a display string pasted into a field is refused there rather than
 half-understood.
 
+## Across the wire
+
+JSON is where the care usually comes undone. `JSON.stringify` refuses a
+`bigint`, so the count becomes `Number(minor) / 100` on the way out and the
+float is back — in the payload a payment API is charged from. The way back in is
+worse because it is silent: `JSON.parse` reads `12.34` into a number that is not
+12.34, and the amount is a cent off before anyone has done arithmetic with it.
+
+```ts
+import { fromWire, toWire } from "amountfield";
+
+toWire(price);                                  // { amount: "123450", currency: "EUR", exponent: 2 }
+fromWire(await response.json());                // { minor: 123450n, currency: "EUR", exponent: 2 }
+fromWire({ amount: "1200", currency: "JPY" });  // exponent 0, from the table
+fromWire({ amount: "12.34", currency: "EUR" }); // MalformedAmount
+```
+
+The count travels as digits, so no decimal point ever reaches `JSON.parse`. A
+decimal in `amount` is **refused** rather than guessed at, and so is a JSON
+number past `Number.MAX_SAFE_INTEGER`, which has already lost digits by the time
+it is looked at. The exponent travels with the count, so an override on one side
+needs no agreement from the other; a payload that carries none falls back to the
+table, where an unknown currency is refused as it is everywhere else.
+
 ## Arithmetic
 
 Amounts add up as whole minor units, so a total cannot drift. Splitting one is
@@ -421,6 +445,7 @@ feature: a silent default of two decimals is the bug it exists to prevent.
 |---|---|
 | Core | exact parsing and formatting in minor units, ISO 4217 exponents with an explicit override, locale separators via `Intl`, partial input while typing, negative amounts, `Money` as `bigint` |
 | Display | `display` with the locale's symbol placement, accounting negatives, narrow symbols and the amount's own decimals; `placementOf` for laying the pieces out by hand |
+| Wire | `toWire` and `fromWire`: the count as digits with its exponent beside it, a decimal or an unsafe JSON number refused |
 | Arithmetic | `add`, `subtract`, `multiply` by an exact ratio with an explicit rounding mode, and `allocate` by largest remainder |
 | Field | pure state machine: typing, blur, incomplete versus invalid, initial value, the caret kept across a rewrite, a paste stripped of the field's own currency and of a unicode minus, per-field `min` and `max`, and `retarget` when the locale or the currency changes underneath |
 | React | `useAmountField` returning `inputProps`, including the `ref` the caret is restored through, tested with a real render |

@@ -1,5 +1,5 @@
 /**
- * amountfield \u2014 a money input for React that never holds a float and never
+ * amountfield — a money input for React that never holds a float and never
  * assumes a currency has two decimals.
  */
 
@@ -34,6 +34,14 @@ export {
   type NegativeStyle,
   type Placement,
 } from "./display.ts";
+
+export {
+  fromWire,
+  toWire,
+  MalformedAmount,
+  type FromWireOptions,
+  type WireAmount,
+} from "./wire.ts";
 
 export {
   add,
