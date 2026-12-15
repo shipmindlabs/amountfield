@@ -1,18 +1,20 @@
 /**
  * The edges and the failure modes of the parts added last: the digits and the
  * minus sign a locale writes, the rule that tells grouping from a decimal, the
- * field's own bounds, a retarget, and showing an amount.
+ * field's own bounds, a retarget, showing an amount, and the shape an amount
+ * travels in.
  *
  * Each of these has a quiet way to be wrong — a digit half-read, a dot stripped
- * as grouping, a bound compared against the wrong unit — and quiet is the only
- * way being wrong about money really matters.
+ * as grouping, a bound compared against the wrong unit, a count that lost its
+ * sign on the wire — and quiet is the only way being wrong about money really
+ * matters.
  */
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { display, placementOf } from "../src/display.ts";
-import { MissingCurrency } from "../src/exponents.ts";
+import { exponentOf, MissingCurrency } from "../src/exponents.ts";
 import {
   blurred,
   caretAfter,
@@ -31,10 +33,13 @@ import {
   withoutBidi,
   type Money,
 } from "../src/money.ts";
+import { fromWire, toWire } from "../src/wire.ts";
 
 const eur: FieldOptions = { currency: "EUR", locale: "en-US" };
 const de: FieldOptions = { currency: "EUR", locale: "de-DE" };
+const usd: FieldOptions = { currency: "USD", locale: "en-US" };
 const kwd: FieldOptions = { currency: "KWD", locale: "en-US" };
+const yen: FieldOptions = { currency: "JPY", locale: "en-US" };
 
 const BIDI = /[\u200E\u200F\u061C\u2066-\u2069]/;
 
@@ -285,4 +290,136 @@ test("a code that is not a code is refused by display as it is by parse", () => 
   assert.throws(() => display({ minor: 1n, currency: "EU", exponent: 2 }), MissingCurrency);
   assert.throws(() => placementOf("euro"), MissingCurrency);
   assert.throws(() => placementOf(""), MissingCurrency);
+});
+
+// marksFor asks Intl for the symbol, the narrow symbol and the code, and strips
+// the longest first — or "F CFA" is left as a stray "F" that reads as nothing.
+test("whatever a locale writes the currency as comes off whole", () => {
+  for (const [currency, locale] of [
+    ["USD", "en-US"],
+    ["EUR", "de-DE"],
+    ["JPY", "ja-JP"],
+    ["XOF", "fr-FR"],
+    ["EGP", "ar-EG"],
+  ] as const) {
+    const options: FieldOptions = { currency, locale };
+    const parts = new Intl.NumberFormat(locale, { style: "currency", currency }).formatToParts(1234);
+    const written = withoutBidi(parts.map((part) => part.value).join(""));
+    const mark = withoutBidi(
+      parts
+        .filter((part) => part.type === "currency")
+        .map((part) => part.value)
+        .join(""),
+    );
+
+    const cleaned = sanitise(written, options);
+    for (const char of mark) {
+      if (!/[\p{L}\p{Sc}]/u.test(char)) continue;
+      assert.ok(!cleaned.includes(char), `${locale} left "${char}" of "${mark}" behind`);
+    }
+
+    const expected = 1234n * 10n ** BigInt(exponentOf(currency));
+    assert.equal(typed(written, options).money?.minor, expected, `${locale} "${written}"`);
+  }
+});
+
+test("format writes the amount's own decimals, and a currency only when asked", () => {
+  const whole: Money = { minor: 1234n, currency: "EUR", exponent: 0 };
+  assert.equal(format(whole, { locale: "en-US" }), "1,234");
+
+  const withMark = format(whole, { locale: "en-US", withCurrency: true });
+  assert.ok(withMark.startsWith("\u20AC"), withMark);
+  assert.ok(withMark.includes("1,234") && !withMark.includes("."), withMark);
+
+  // Intl keeps two decimals for the code; the amount's exponent overrules it.
+  const tokyo: Money = { minor: 1200n, currency: "JPY", exponent: 0 };
+  assert.equal(format(tokyo, { locale: "en-US" }), "1,200");
+  const shown = format(tokyo, { locale: "en-US", withCurrency: true });
+  assert.ok(shown.includes("1,200") && !shown.includes("."), shown);
+});
+
+// A sign in front of nothing is the one amount where -0 could survive into a
+// payload and come back as something a reader has to interpret.
+test("a negative nothing is nothing, with no minus left anywhere", () => {
+  const nothing = amount("-0.00", eur);
+  assert.equal(nothing.minor, 0n);
+  assert.equal(toDecimalString(nothing), "0.00");
+  assert.equal(format(nothing, { locale: "en-US" }), "0.00");
+  assert.equal(toWire(nothing).amount, "0");
+  assert.equal(blurred(typed("-0.00", eur), eur).text, "0.00");
+  assert.equal(toDecimalString(amount("-0", yen)), "0");
+});
+
+test("the wire shape normalises the code and the count, and refuses neither quietly", () => {
+  assert.deepEqual(toWire({ minor: -4560n, currency: "eur ", exponent: 2 }), {
+    amount: "-4560",
+    currency: "EUR",
+    exponent: 2,
+  });
+  assert.throws(() => toWire({ minor: 1n, currency: "EURO", exponent: 2 }), MissingCurrency);
+
+  // A sign, padding or whitespace on the way in; one canonical count on the way
+  // back out, so the two sides never compare strings that differ by a zero.
+  for (const [sent, count] of [["+12", "12"], ["  -0012  ", "-12"], ["-0", "0"]] as const) {
+    assert.equal(toWire(fromWire({ amount: sent, currency: "EUR" })).amount, count, sent);
+  }
+});
+
+test("a caret outside the text is brought back inside it", () => {
+  assert.equal(caretAfter("1234.56", 99, "1234.56", eur), 7);
+  assert.equal(caretAfter("1234.56", -3, "1234.56", eur), 0);
+  // And across a rewrite, where it is the count of digits that is kept.
+  assert.equal(caretAfter("1,234.56", 99, "1234.56", eur), 7);
+  assert.equal(caretAfter("1234.56", -3, "1,234.56", eur), 0);
+  assert.equal(typed("12.34", eur, 99).caret, 5);
+});
+
+test("a retarget that changes nothing changes nothing", () => {
+  const half = typed("1,", eur);
+  assert.equal(retarget(half, eur, eur), half, "a half-typed text was rewritten for nothing");
+
+  const settled = blurred(typed("1234.5", eur), eur);
+  const again = retarget(settled, eur, { currency: "eur", locale: "en-US" });
+  assert.equal(again.text, settled.text);
+  assert.equal(again.caret, settled.caret);
+  assert.equal(again.money?.minor, 123450n);
+  assert.equal(again.problem, null);
+});
+
+// Two codes with the same exponent still mean different money, so the text is
+// read again — it just happens to read.
+test("a currency change with the same decimals reads the text again under the new code", () => {
+  const price = blurred(typed("1234.56", eur), eur);
+  assert.equal(price.text, "1,234.56");
+
+  const dollars = retarget(price, eur, usd);
+  assert.equal(dollars.text, "1,234.56");
+  assert.equal(dollars.money?.minor, 123456n);
+  assert.equal(dollars.money?.currency, "USD");
+  assert.equal(dollars.problem, null);
+});
+
+test("two decimal points are two decimal points, whichever character they are", () => {
+  assert.equal(failure("1.2.3", eur), "too-many-separators");
+  assert.equal(failure("1,2,3", de), "too-many-separators");
+  assert.equal(typed("1.2.3", eur).incomplete, false);
+  // In de-DE a dot is grouping, so the same characters are judged by grouping.
+  assert.equal(failure("1.2.3", de), "bad-grouping");
+});
+
+test("blur rewrites once and has nothing left to do the second time", () => {
+  const once = blurred(typed("1234.5", eur, 6), eur);
+  const twice = blurred(once, eur);
+  assert.equal(twice.text, once.text);
+  assert.equal(twice.caret, once.caret);
+  assert.equal(twice.money?.minor, once.money?.minor);
+  assert.equal(twice.problem, null);
+});
+
+test("a currency with no decimals takes the separator but not a digit behind it", () => {
+  assert.equal(amount("1200.", yen).minor, 1200n);
+  assert.equal(failure("1200.0", yen), "too-many-decimals");
+  // More typing only adds decimals, so a fraction yen has no room for is wrong.
+  assert.equal(isIncomplete("1200.0", yen), false);
+  assert.equal(blurred(typed("1200.", yen), yen).text, "1,200");
 });
