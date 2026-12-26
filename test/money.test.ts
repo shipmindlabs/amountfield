@@ -6,6 +6,7 @@ import {
   format,
   isIncomplete,
   parse,
+  separatorsFor,
   toDecimalString,
   type Money,
 } from "../src/money.ts";
@@ -15,6 +16,7 @@ const eur: FieldOptions = { currency: "EUR", locale: "en-US" };
 const de: FieldOptions = { currency: "EUR", locale: "de-DE" };
 const fr: FieldOptions = { currency: "EUR", locale: "fr-FR" };
 const jpy: FieldOptions = { currency: "JPY", locale: "ja-JP" };
+const india: FieldOptions = { currency: "EUR", locale: "en-IN" };
 
 function amount(text: string, options: FieldOptions): Money {
   const result = parse(text, options);
@@ -92,6 +94,40 @@ test("a decimal disguised as grouping is refused, not read a hundredfold", () =>
   assert.equal(amount("12.345.678", de).minor, 1234567800n);
   // Lakh-style grouping is what several locales genuinely write.
   assert.equal(amount("1,23,456.78", { currency: "EUR", locale: "en-IN" }).minor, 12345678n);
+});
+
+test("the size of a middle group is the locale's own", () => {
+  assert.equal(separatorsFor("en-US").secondary, 3);
+  assert.equal(separatorsFor("de-DE").secondary, 3);
+  assert.equal(separatorsFor("en-IN").secondary, 2);
+});
+
+test("lakh grouping is refused where the locale writes groups of three", () => {
+  assert.equal(failure("1,23,456.78", eur), "bad-grouping");
+  assert.equal(failure("1,2,345", eur), "bad-grouping");
+  assert.equal(failure("12.34.567", de), "bad-grouping");
+
+  // And the other way round: a group of three in the middle is not en-IN.
+  assert.equal(amount("12,34,567.89", india).minor, 123456789n);
+  assert.equal(failure("1,234,567", india), "bad-grouping");
+  assert.equal(failure("123,456", india), "bad-grouping");
+});
+
+test("a finished middle group of the wrong size is wrong, not unfinished", () => {
+  for (const text of ["1,23,456", "1,23,"]) {
+    const state = typed(text, eur);
+    assert.equal(state.incomplete, false, `"${text}" should be wrong`);
+    assert.equal(state.problem, "bad-grouping", `for "${text}"`);
+  }
+
+  for (const text of ["1,2", "12,345,", "12,345,6"]) {
+    assert.equal(isIncomplete(text, eur), true, `"${text}" should be unfinished`);
+  }
+
+  // The same characters are on their way to a lakh in en-IN.
+  assert.equal(isIncomplete("1,23,", india), true);
+  assert.equal(isIncomplete("1,23,4", india), true);
+  assert.equal(isIncomplete("1,234,", india), false);
 });
 
 test("a group separator in the fraction is not a number", () => {

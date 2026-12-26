@@ -29,6 +29,11 @@ export type Separators = {
   readonly decimal: string;
   /** Between groups of thousands. May be empty. */
   readonly group: string;
+  /**
+   * How many digits a group before the final one has: 3 in en-US, 2 in en-IN,
+   * 0 where the locale does not group. The final group always has three.
+   */
+  readonly secondary: number;
   /** The locale's ten digits in order: "0123456789", or the Arabic-Indic ones. */
   readonly digits: string;
   /** The minus this locale writes, without the bidi marks Intl emits with it. */
@@ -50,9 +55,9 @@ export function withoutBidi(text: string): string {
 const separators = new Map<string, Separators>();
 
 /**
- * Read how a locale writes numbers — its separators, its digits and its minus
- * sign — from the platform rather than a table this library would have to
- * maintain and get wrong.
+ * Read how a locale writes numbers — its separators, its group sizes, its
+ * digits and its minus sign — from the platform rather than a table this
+ * library would have to maintain and get wrong.
  */
 export function separatorsFor(locale: string): Separators {
   // Parsing runs on every keystroke, and building the formatter is the
@@ -60,9 +65,15 @@ export function separatorsFor(locale: string): Separators {
   const known = separators.get(locale);
   if (known) return known;
 
-  const parts = new Intl.NumberFormat(locale, { useGrouping: true }).formatToParts(1234567.8);
+  const grouped = new Intl.NumberFormat(locale, { useGrouping: true });
+  const parts = grouped.formatToParts(1234567.8);
   const decimal = withoutBidi(parts.find((part) => part.type === "decimal")?.value ?? ".");
   const group = withoutBidi(parts.find((part) => part.type === "group")?.value ?? "");
+
+  // Nine digits, so that the second-to-last group is a full one in every locale
+  // rather than whatever was left over at the front.
+  const integers = grouped.formatToParts(123456789).filter((part) => part.type === "integer");
+  const secondary = [...(integers.at(-2)?.value ?? "")].length;
 
   const plain = new Intl.NumberFormat(locale, { useGrouping: false });
   let written = "";
@@ -72,6 +83,7 @@ export function separatorsFor(locale: string): Separators {
   const found = {
     decimal,
     group,
+    secondary,
     // A numbering system whose digits were not one character each would make the
     // mapping in asciiNumerals misread an amount rather than refuse it.
     digits: written.length === 10 ? written : ASCII_DIGITS,
@@ -136,7 +148,7 @@ export function parse(text: string, options: ParseOptions): ParseResult {
   const currency = normalizeCurrency(options.currency);
   const exponent = exponentOf(currency, options.exponent);
   const locale = separatorsFor(options.locale ?? "en-US");
-  const { decimal, group } = locale;
+  const { decimal, group, secondary } = locale;
 
   // The locale's own digits and minus sign are what `format` wrote, so they are
   // read here as well as the ASCII ones.
@@ -167,15 +179,13 @@ export function parse(text: string, options: ParseOptions): ParseResult {
   // a decimal written with the wrong separator, and silently stripping the dot
   // would read it as 1234.00 — off by a factor of a hundred, which is the exact
   // failure this module exists to prevent. The rule that separates the two:
-  // the final group must be exactly three digits, and no group may exceed
-  // three. (Groups of one or two before the last accommodate lakh-style
-  // grouping, which several locales really use.)
+  // the final group must be exactly three digits, and the ones before it must
+  // have the size this locale writes — three in en-US, two in en-IN, where
+  // "1,23,456" is a lakh rather than a slip.
   if (group && whole.includes(group)) {
     const groups = whole.split(group);
     const plausible =
-      groups.every((piece) => /^\d+$/.test(piece)) &&
-      groups.every((piece) => piece.length <= 3) &&
-      groups[groups.length - 1]!.length === 3;
+      leadingGroupsFit(groups, secondary) && /^\d{3}$/.test(groups[groups.length - 1]!);
     if (!plausible) return { ok: false, reason: "bad-grouping" };
     whole = groups.join("");
   }
@@ -202,7 +212,7 @@ export function isIncomplete(text: string, options: ParseOptions): boolean {
 
   const exponent = exponentOf(options.currency, options.exponent);
   const locale = separatorsFor(options.locale ?? "en-US");
-  const { decimal, group } = locale;
+  const { decimal, group, secondary } = locale;
 
   let rest = asciiNumerals(text, locale).trim();
   if (rest === "") return true;
@@ -216,21 +226,30 @@ export function isIncomplete(text: string, options: ParseOptions): boolean {
   // More typing only ever adds decimals, so a fraction that is already too long
   // is wrong rather than unfinished.
   if (!/^\d*$/.test(fraction) || fraction.length > exponent) return false;
-  return isPrefixOfGrouping(whole, group);
+  return isPrefixOfGrouping(whole, group, secondary);
 }
 
 /** Whether a whole part could still grow into a correctly grouped one. */
-function isPrefixOfGrouping(whole: string, group: string): boolean {
+function isPrefixOfGrouping(whole: string, group: string, secondary: number): boolean {
   if (!group || !whole.includes(group)) return /^\d*$/.test(whole);
   const groups = whole.split(group);
-  // Every group but the last is finished, so it has to be one to three digits.
+  // Every group but the last is finished, so it has to have its size already.
   // The last one is still being typed: it may be short, or not there at all.
-  return groups.every(
-    (piece, index) =>
-      /^\d*$/.test(piece) &&
-      piece.length <= 3 &&
-      (piece.length > 0 || index === groups.length - 1),
-  );
+  return leadingGroupsFit(groups, secondary) && /^\d{0,3}$/.test(groups[groups.length - 1]!);
+}
+
+/**
+ * Whether every group before the final one has the size the locale writes. The
+ * first holds whatever digits are left over, so it may be shorter, never empty.
+ */
+function leadingGroupsFit(groups: readonly string[], secondary: number): boolean {
+  return groups
+    .slice(0, -1)
+    .every(
+      (piece, index) =>
+        /^\d+$/.test(piece) &&
+        (index === 0 ? piece.length <= secondary : piece.length === secondary),
+    );
 }
 
 export type FormatOptions = {
