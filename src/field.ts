@@ -39,8 +39,8 @@ export type FieldState = {
   readonly problem: FieldProblem | null;
   /**
    * True when the text is a prefix of a valid amount rather than wrong — and
-   * when the amount is still short of the field's minimum, which more typing
-   * can reach.
+   * when the amount is outside a bound that more typing can still reach: short
+   * of the minimum, or behind a minus and not yet down to the maximum.
    */
   readonly incomplete: boolean;
   /** Where the caret belongs in `text`, after whatever rewrote it. */
@@ -85,12 +85,10 @@ export function typed(raw: string, options: FieldOptions, caret: number = raw.le
 
   const result = parse(text, options);
   if (result.ok) {
-    // The two bounds are not symmetrical, because typing is not. Past the
-    // maximum is wrong at once: more digits only make the number larger. Short
-    // of the minimum is unfinished — "1" is on the way to "100" — so it waits
-    // for blur instead of reddening the field under the caret.
+    // A bound that more typing can reach waits for blur instead of reddening
+    // the field under the caret; one it cannot reach is wrong at once.
     const outside = settled(result.money, limits);
-    if (outside === "below-minimum") {
+    if (reachable(outside, text)) {
       return { text, money: result.money, problem: null, incomplete: true, caret: at };
     }
     return { text, money: result.money, problem: outside, incomplete: false, caret: at };
@@ -107,7 +105,7 @@ export function typed(raw: string, options: FieldOptions, caret: number = raw.le
 /**
  * The field lost focus. This is where reformatting belongs: the value stops
  * moving, so rewriting it cannot fight the person entering it. It is also where
- * an amount that never reached the minimum becomes a problem.
+ * an amount that never reached the bound it was on the way to becomes a problem.
  */
 export function blurred(state: FieldState, options: FieldOptions): FieldState {
   const limits = bounds(options);
@@ -152,9 +150,11 @@ export function retarget(state: FieldState, from: FieldOptions, to: FieldOptions
   const limits = bounds(to);
   const text = before === after ? state.text : format(state.money, { locale: to.locale });
   const outside = settled(state.money, limits);
-  // The asymmetry typing has: short of the minimum is unfinished while the
-  // amount is still being entered, and a problem once it has stopped moving.
-  const unfinished = outside === "below-minimum" && state.incomplete;
+  // The rule typing has: a bound still within reach is unfinished while the
+  // amount is being entered, and a problem once it has stopped moving. The text
+  // is sanitised first because an earlier retarget may have written the minus
+  // as the locale does, which is not always the ASCII one.
+  const unfinished = state.incomplete && reachable(outside, sanitise(state.text, from));
   return {
     text,
     money: state.money,
@@ -299,6 +299,20 @@ function settled(money: Money, limits: Bounds): FieldProblem | null {
   if (limits.max && money.minor > limits.max.minor) return "above-maximum";
   if (limits.min && money.minor < limits.min.minor) return "below-minimum";
   return null;
+}
+
+/**
+ * Whether an amount outside a bound is unfinished rather than wrong while it is
+ * still being typed.
+ *
+ * Short of the minimum always is: "1" is on the way to "100". Past the maximum
+ * depends on the sign, because more digits make a positive amount larger and a
+ * negative one smaller: "-1" is on the way to "-100". The sign is read from the
+ * sanitised text, since the amount of "-0" no longer carries one.
+ */
+function reachable(outside: FieldProblem | null, text: string): boolean {
+  if (outside === "above-maximum") return text.startsWith("-");
+  return outside === "below-minimum";
 }
 
 // The minus a spreadsheet, a PDF or a Japanese keyboard writes.

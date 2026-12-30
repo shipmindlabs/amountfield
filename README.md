@@ -242,7 +242,7 @@ written and translated where the rest of the copy lives:
 | `bad-grouping` | a group separator where the digits are not grouped: `12 3456` |
 | `not-a-number` | characters an amount cannot contain, including a currency that is not the field's |
 | `empty` | nothing to read — `parse` only; a field reports this as incomplete |
-| `above-maximum` | larger than the field's `max`, reported while typing |
+| `above-maximum` | larger than the field's `max`, reported while typing, or on blur behind a minus |
 | `below-minimum` | smaller than the field's `min`, reported on blur |
 
 **Submit the minor units, not a decimal.** `JSON.stringify` throws on a `bigint`,
@@ -302,11 +302,14 @@ with an exponent an override moved — is refused the way `add` refuses to add t
 such amounts: it throws `CurrencyMismatch` or `ExponentMismatch`, because it is
 a mistake in the calling code rather than something the person typing can fix.
 
-The two sides are not symmetrical, because typing is not. Above the maximum is
+What happens above the maximum depends on the sign, because more digits make a
+positive amount larger and a negative one smaller. A positive amount above it is
 wrong at once: `1000.01` in a field that stops at `1000` cannot be rescued by
-typing more digits, which only make the number larger. Below the minimum is
-**unfinished** rather than wrong — `1` is on the way to `100` — so
-`field.incomplete` is true, nothing is marked invalid, and the field reports
+typing on. Behind a minus it is **unfinished** rather than wrong: in a field that
+stops at `-50`, `-1` is on the way to `-100`, and so is `-0` on the way to
+`-0.50` in one that stops at `-0.10`. Below the minimum is unfinished too — `1`
+is on the way to `100`. While an amount is unfinished `field.incomplete` is true
+and nothing is marked invalid; the field reports `above-maximum` or
 `below-minimum` on blur, when the value has stopped moving.
 
 The amount is there in either case: `field.money` is what the text says, and

@@ -7,7 +7,15 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { CurrencyMismatch, ExponentMismatch } from "../src/arithmetic.ts";
-import { blurred, caretAfter, initial, sanitise, typed, type FieldOptions } from "../src/field.ts";
+import {
+  blurred,
+  caretAfter,
+  initial,
+  retarget,
+  sanitise,
+  typed,
+  type FieldOptions,
+} from "../src/field.ts";
 import { parse, type Money } from "../src/money.ts";
 
 const eur: FieldOptions = { currency: "EUR", locale: "en-US" };
@@ -25,6 +33,13 @@ const bounded: FieldOptions = {
   ...eur,
   min: amount("10.00", eur),
   max: amount("1000.00", eur),
+};
+
+// Both bounds on the negative side, where more digits make an amount smaller.
+const owed: FieldOptions = {
+  ...eur,
+  min: amount("-1000.00", eur),
+  max: amount("-50.00", eur),
 };
 
 test("a caret nothing rewrote stays where the browser put it", () => {
@@ -115,7 +130,7 @@ test("a field that starts with an amount starts with the caret after it", () => 
   assert.equal(start.caret, start.text.length);
 });
 
-// Typing on past the maximum cannot make the number smaller, so there is
+// Typing on past the maximum cannot make a positive number smaller, so there is
 // nothing to wait for: it is wrong at once.
 test("an amount above the maximum is a problem as soon as it is typed", () => {
   const state = typed("1000.01", bounded);
@@ -160,6 +175,54 @@ test("an amount below the minimum stays calm until blur", () => {
   // An empty field is unfinished rather than below anything.
   assert.equal(typed("", bounded).problem, null);
   assert.equal(typed("", bounded).incomplete, true);
+});
+
+// "-1" is on the way to "-100" the way "1" is on the way to "100".
+test("a negative amount above a negative maximum stays calm until blur", () => {
+  for (const [text, minor] of [["-1", -100n], ["-0", 0n]] as const) {
+    const typing = typed(text, owed);
+    assert.equal(typing.problem, null, `"${text}" reddened on the way to the maximum`);
+    assert.equal(typing.incomplete, true, text);
+    assert.equal(typing.money?.minor, minor, text);
+
+    const end = blurred(typing, owed);
+    assert.equal(end.problem, "above-maximum", text);
+    assert.equal(end.incomplete, false, text);
+  }
+
+  // Typing on until the maximum is reached clears it.
+  const enough = typed("-100", owed);
+  assert.equal(enough.problem, null);
+  assert.equal(enough.incomplete, false);
+  assert.equal(typed("-50", owed).problem, null);
+
+  // Without a minus, more digits only lead further away.
+  const positive = typed("5", owed);
+  assert.equal(positive.problem, "above-maximum");
+  assert.equal(positive.incomplete, false);
+});
+
+test("a locale change leaves an amount on its way to a negative maximum unfinished", () => {
+  const german: FieldOptions = { ...owed, locale: "de-DE" };
+
+  const moved = retarget(typed("-1", german), german, owed);
+  assert.equal(moved.text, "-1.00");
+  assert.equal(moved.money?.minor, -100n);
+  assert.equal(moved.problem, null);
+  assert.equal(moved.incomplete, true);
+  assert.equal(blurred(moved, owed).problem, "above-maximum");
+
+  // sv-SE writes a minus that is not the ASCII one, and it is still a minus on
+  // the way out of that locale.
+  const swedish: FieldOptions = { ...owed, locale: "sv-SE" };
+  const back = retarget(retarget(typed("-1", german), german, swedish), swedish, owed);
+  assert.equal(back.problem, null);
+  assert.equal(back.incomplete, true);
+
+  // An amount that has stopped moving keeps its problem.
+  const left = retarget(blurred(typed("-1", german), german), german, owed);
+  assert.equal(left.problem, "above-maximum");
+  assert.equal(left.incomplete, false);
 });
 
 test("a bound only one way is a bound only one way", () => {
